@@ -150,7 +150,15 @@ class LiveSubscriptionStore:
             ),
             "created_at": int(time.time()),
         }
-        if pending_start:
+        if (
+            item["last_map_index"]
+            and item["last_map_name"]
+            and _waiting_for_map_start(snapshot)
+        ):
+            item["awaiting_map_start"] = True
+            item["last_map_index"] -= 1
+            item["last_map_name"] = ""
+        if pending_start or (match.get("live") and not item["last_map_index"]):
             item["pending_start"] = True
             try:
                 item["start_unix"] = int(float(match.get("unix") or 0))
@@ -197,19 +205,26 @@ class LiveSubscriptionStore:
         return removed
 
 
-def _first_map_started(snapshot: dict) -> bool:
+def _map_has_started(snapshot: dict) -> bool:
     if int(snapshot.get("active_map_index") or 0) <= 0:
         return False
     if not str(snapshot.get("current_map_name") or "").strip():
         return False
-    if snapshot.get("round_live") is not None:
-        return snapshot.get("round_live") is True
+    if snapshot.get("round_live") is True:
+        return True
     score = str(snapshot.get("current_score") or "").strip()
     try:
         left, right = (int(value) for value in score.split(":"))
     except (TypeError, ValueError):
         return False
     return left + right > 0
+
+
+def _waiting_for_map_start(snapshot: dict) -> bool:
+    return (
+        snapshot.get("round_live") is False
+        or snapshot.get("current_score") == "0:0"
+    ) and not _map_has_started(snapshot)
 
 
 def _is_bo1(snapshot: dict) -> bool:
@@ -318,7 +333,7 @@ def advance_subscription(
     previous_name = str(updated.get("last_map_name") or "")
     current_name = str(snapshot.get("current_map_name") or "")
     if updated.get("pending_start"):
-        if not _first_map_started(snapshot):
+        if not _map_has_started(snapshot):
             if current_index and current_name:
                 updated["awaiting_map_start"] = True
             return updated, events, False
@@ -335,7 +350,7 @@ def advance_subscription(
         and current_name
         and previous_name.casefold() != current_name.casefold()
     )
-    if map_changed and snapshot.get("round_live") is False:
+    if map_changed and _waiting_for_map_start(snapshot):
         updated["awaiting_map_start"] = True
         return updated, events, False
     if map_changed:

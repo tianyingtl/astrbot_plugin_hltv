@@ -2204,6 +2204,52 @@ class LiveSubscriptionTests(unittest.TestCase):
             self.assertEqual(item["start_unix"], 1234567890)
             self.assertEqual(item["last_map_index"], 0)
 
+    def test_live_subscription_during_map_warmup_notifies_at_pistol_start(self):
+        match = {"id": "123", "url": "/matches/123/test", "live": True}
+        for index, name in ((1, "Cache"), (2, "Mirage")):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as temp:
+                warmup = {
+                    "status": "live",
+                    "active_map_index": index,
+                    "current_map_name": name,
+                    "current_score": "0:0",
+                    "round_live": False,
+                }
+                path = Path(temp) / "subscriptions.json"
+                LiveSubscriptionStore(path).add(
+                    match, warmup, umo="group:1", user_id="42", user_name="Chiaki"
+                )
+                waiting = LiveSubscriptionStore(path).all()[0]
+                waiting, events, _ = advance_subscription(waiting, warmup)
+                self.assertEqual(events, [])
+
+                started = {**warmup, "round_live": True}
+                updated, events, _ = advance_subscription(waiting, started)
+                self.assertEqual([item["kind"] for item in events], ["map_started"])
+                _, events, _ = advance_subscription(updated, started)
+                self.assertEqual(events, [])
+
+    def test_start_notice_recovers_when_polling_between_rounds(self):
+        between_rounds = {
+            "status": "live",
+            "active_map_index": 1,
+            "current_map_name": "Cache",
+            "current_score": "1:0",
+            "round_live": False,
+        }
+        waiting = {"pending_start": True, "last_map_index": 0}
+        _, events, _ = advance_subscription(waiting, between_rounds)
+        self.assertEqual([item["kind"] for item in events], ["map_started"])
+
+        second_map = {
+            **between_rounds, "active_map_index": 2, "current_map_name": "Mirage"
+        }
+        watching = {"last_map_index": 1, "last_map_name": "Cache"}
+        updated, events, _ = advance_subscription(watching, second_map)
+        self.assertEqual([item["kind"] for item in events], ["map_started"])
+        _, events, _ = advance_subscription(updated, second_map)
+        self.assertEqual(events, [])
+
     def test_pending_match_notifies_once_when_first_map_really_starts(self):
         subscription = {
             "pending_start": True,
