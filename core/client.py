@@ -53,12 +53,14 @@ try:
     from curl_cffi.const import CurlECode, CurlWsFlag
     from curl_cffi.requests import Session as CurlSession
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    from curl_cffi.requests.websockets import WebSocketTimeout
 except (ImportError, OSError):
     CurlSession = None
     CurlAsyncSession = None
     CurlError = OSError
     CurlECode = None
     CurlWsFlag = None
+    WebSocketTimeout = TimeoutError
 
 try:
     from hltv_async_api import Hltv
@@ -101,6 +103,11 @@ _SCOREBOT_HOSTS = {"scorebot-lb.hltv.org", "scorebot-secure.hltv.org"}
 _RANKING_URL = "https://www.hltv.org/ranking/teams"
 _VRS_URL = "https://www.hltv.org/valve-ranking/teams"
 _HOME_URL = "https://www.hltv.org/"
+_SCOREBOT_HEADERS = {
+    "origin": _HOME_URL.rstrip("/"),
+    "accept-language": "en-US,en;q=0.9",
+    "cache-control": "no-cache",
+}
 _HLTV_TOP20_IMAGE_HOSTS = {
     "www.hltv.org",
     "img-cdn.hltv.org",
@@ -245,6 +252,8 @@ class HltvClient:
         self._retry_at = 0.0
         self._request_failures = 0
         self._proxy_index = 0
+        self._opening_scores: dict[str, dict | None] = {}
+        self._scorebot_retry_at = 0.0
 
     # ---------------------------------------------------------------- 基础设施
 
@@ -911,6 +920,17 @@ class HltvClient:
                 return b"".join(chunks).decode("utf-8", errors="replace")
         return ""
 
+    @staticmethod
+    def _scorebot_subscriptions(list_id: str) -> tuple[str, str]:
+        def packet(event: str, data: dict) -> str:
+            payload = json.dumps({"token": "", **data}, separators=(",", ":"))
+            return "42" + json.dumps([event, payload], separators=(",", ":"))
+
+        return (
+            packet("readyForScores", {"listIds": [int(list_id)]}),
+            packet("readyForMatch", {"listId": list_id}),
+        )
+
     @classmethod
     def _fetch_scorebot_sync(
         cls, config: dict, *, proxy: str | None, timeout: int
@@ -931,26 +951,12 @@ class HltvClient:
         if proxy:
             options["proxy"] = proxy
         referer = str(config.get("referer") or "https://www.hltv.org/")
-        headers = {
-            "origin": "https://www.hltv.org",
-            "accept-language": "en-US,en;q=0.9",
-            "cache-control": "no-cache",
-        }
-
         try:
             ws = session.ws_connect(
                 endpoint,
-                headers=headers,
+                headers=_SCOREBOT_HEADERS,
                 referer=referer,
                 **options,
-            )
-            legacy_subscription = json.dumps(
-                {"token": "", "listIds": [int(config["list_id"])]},
-                separators=(",", ":"),
-            )
-            current_subscription = json.dumps(
-                {"token": "", "listId": config["list_id"]},
-                separators=(",", ":"),
             )
             legacy = None
             scoreboard = None
@@ -964,22 +970,8 @@ class HltvClient:
                     ws.send("40", CurlWsFlag.TEXT)
                     continue
                 if incoming == "40" and not subscribed:
-                    ws.send(
-                        "42"
-                        + json.dumps(
-                            ["readyForScores", legacy_subscription],
-                            separators=(",", ":"),
-                        ),
-                        CurlWsFlag.TEXT,
-                    )
-                    ws.send(
-                        "42"
-                        + json.dumps(
-                            ["readyForMatch", current_subscription],
-                            separators=(",", ":"),
-                        ),
-                        CurlWsFlag.TEXT,
-                    )
+                    for packet in cls._scorebot_subscriptions(config["list_id"]):
+                        ws.send(packet, CurlWsFlag.TEXT)
                     subscribed = True
                     continue
                 if incoming == "2":
@@ -1017,6 +1009,11 @@ class HltvClient:
             session.close()
 
     async def _fetch_scorebot(self, config: dict) -> dict | None:
+        list_id = config["list_id"]
+        if list_id in self._opening_scores:
+            return self._opening_scores[list_id]
+        if time.monotonic() < self._scorebot_retry_at:
+            return None
         routes = [*self._proxy_list, None] if self._proxy_list else [None]
         for proxy in routes:
             try:
@@ -1027,12 +1024,103 @@ class HltvClient:
                     timeout=self._timeout,
                 )
             except Exception as e:
+                if self._pause_scorebot_if_denied(e):
+                    return None
                 logger.warning(
                     f"[hltv] scorebot 获取失败（经 {proxy or '直连'}）: {e!r}"
                 )
                 continue
             if score is not None:
                 return score
+        return None
+
+    def _pause_scorebot_if_denied(self, error: Exception) -> bool:
+        if not re.search(r"\b(?:403|429)\b", str(error)):
+            return False
+        self._scorebot_retry_at = time.monotonic() + 900
+        logger.warning("[hltv] Scorebot 拒绝连接，暂停新连接 15 分钟，保留订阅")
+        return True
+
+    async def wait_for_map_opening(self, snapshot: dict, after_map: int) -> dict | None:
+        config = snapshot["_opening_config"]
+        list_id = config["list_id"]
+        if CurlAsyncSession is None or time.monotonic() < self._scorebot_retry_at:
+            return None
+        self._opening_scores[list_id] = None
+        try:
+            async with CurlAsyncSession(impersonate="chrome") as session:
+                async with session.ws_connect(
+                    f"{config['url'].replace('https://', 'wss://', 1)}/socket.io/?EIO=3&transport=websocket",
+                    headers=_SCOREBOT_HEADERS, referer=config.get("referer") or _HOME_URL,
+                    proxy=self._proxy_list[self._proxy_index] if self._proxy_list else None,
+                    timeout=min(max(self._timeout, 5), 20),
+                ) as ws:
+                    return await self._read_map_opening(ws, snapshot, config, after_map)
+        except (CurlError, OSError, ValueError) as exc:
+            if not self._pause_scorebot_if_denied(exc):
+                logger.warning(f"[hltv] 开图连接已断开({list_id}): {type(exc).__name__}")
+            return None
+        finally:
+            self._opening_scores.pop(list_id, None)
+
+    async def _read_map_opening(
+        self, ws: Any, snapshot: dict, config: dict, after_map: int
+    ) -> dict | None:
+        list_id = config["list_id"]
+        greeting = await ws.recv_str(timeout=self._timeout)
+        if not greeting.startswith("0{"):
+            return None
+        timings = json.loads(greeting[1:])
+        ping_interval = max(1, timings.get("pingInterval", 25000) / 1000)
+        ping_timeout = timings.get("pingTimeout", 60000) / 1000
+        deadline = time.monotonic() + 600
+        ping_at = time.monotonic() + ping_interval
+        waiting_pong = False
+        legacy = scoreboard = None
+        await ws.send_str("40")
+        while (now := time.monotonic()) < deadline:
+            # Engine.IO 3 expects the client to initiate heartbeats.
+            if now >= ping_at:
+                if waiting_pong:
+                    return None
+                await ws.send_str("2")
+                waiting_pong, ping_at = True, now + ping_timeout
+            try:
+                incoming = await ws.recv_str(timeout=min(deadline, ping_at) - now)
+            except WebSocketTimeout:
+                continue
+            if incoming == "40":
+                for packet in self._scorebot_subscriptions(list_id):
+                    await ws.send_str(packet)
+            elif incoming == "3":
+                waiting_pong, ping_at = False, time.monotonic() + ping_interval
+            elif incoming == "2":
+                await ws.send_str("3")
+            elif incoming.startswith("42"):
+                event, body, *_ = json.loads(incoming[2:])
+                if not isinstance(body, dict):
+                    continue
+                if event == "score" and str(body.get("listId")) == list_id:
+                    legacy = body
+                elif event == "scoreboard":
+                    scoreboard = body
+                else:
+                    continue
+                score = self._combine_scorebot_events(legacy, scoreboard, list_id)
+                self._opening_scores[list_id] = score
+                if not scoreboard or scoreboard.get("live") is not True:
+                    continue
+                summary = self.summarize_scorebot(score, config, snapshot.get("maps") or [])
+                index = summary["active_map_index"]
+                if (
+                    summary.get("round_live") and index > after_map
+                    and summary["current_map_name"] not in {"", "?"}
+                    and not any(m.get("finished") and m.get("ordinal") == index for m in summary["maps"])
+                ):
+                    return {
+                        **snapshot, **summary, "map_ratings": [], "ratings": [],
+                        "maps_score": summary["maps_score"] or snapshot.get("maps_score", ""),
+                    }
         return None
 
     @staticmethod
@@ -1425,8 +1513,21 @@ class HltvClient:
                 return snapshot
             config = self._parse_scorebot_config(page)
             if not config:
+                # The scheduled page can publish the teams before showing the scoreboard.
+                teams = [
+                    page.select_one(f'.team{side}-gradient a[href^="/team/"]')
+                    for side in (1, 2)
+                ]
+                opening = self._scorebot_config_from_match({
+                    "id": match_id, "url": url,
+                    **{f"team{side}_id": team["href"].split("/")[2]
+                       for side, team in enumerate(teams, 1) if team},
+                })
+                if opening:
+                    snapshot["_opening_config"] = opening
                 return snapshot
             config["referer"] = url
+            snapshot["_opening_config"] = config
             score = await self._fetch_scorebot(config)
             if score is None:
                 return snapshot

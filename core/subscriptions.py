@@ -332,6 +332,8 @@ def advance_subscription(
     current_index = int(snapshot.get("active_map_index") or 0)
     previous_name = str(updated.get("last_map_name") or "")
     current_name = str(snapshot.get("current_map_name") or "")
+    if 0 < current_index < previous_index:
+        return updated, events, False
     if updated.get("pending_start"):
         if not _map_has_started(snapshot):
             if current_index and current_name:
@@ -359,6 +361,8 @@ def advance_subscription(
     updated["last_map_index"] = max(previous_index, current_index)
     if current_name:
         updated["last_map_name"] = current_name
-    elif snapshot.get("maps") and snapshot["maps"][-1].get("finished"):
-        updated["awaiting_map_start"] = True
+    else:
+        maps = snapshot.get("maps") or []
+        if 0 < current_index < len(maps) and maps[current_index - 1].get("finished"):
+            updated["awaiting_map_start"] = True
     return updated, events, False

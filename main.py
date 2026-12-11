@@ -119,6 +119,8 @@ class HltvPlugin(Star):
             20, min(int(config.get("live_poll_interval", 45)), 300)
         )
         self._live_watch_task: asyncio.Task | None = None
+        self._opening_tasks: dict[str, asyncio.Task] = {}
+        self._live_notice_lock = asyncio.Lock()
         migrate_legacy_data()
         self.live_subscriptions = LiveSubscriptionStore()
         self.spoiler_delays = SpoilerDelayStore()
@@ -1826,20 +1828,15 @@ class HltvPlugin(Star):
     async def _live_watch_loop(self):
         while True:
             try:
-                waiting = await self._poll_live_subscriptions()
-                interval = (
-                    min(self.live_poll_interval, 10)
-                    if waiting
-                    else self.live_poll_interval
-                )
-                await asyncio.sleep(interval)
+                await self._poll_live_subscriptions()
+                await asyncio.sleep(self.live_poll_interval)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error(f"[hltv] 直播提醒循环异常: {e!r}")
                 await asyncio.sleep(self.live_poll_interval)
 
-    async def _poll_live_subscriptions(self) -> bool:
+    async def _poll_live_subscriptions(self) -> None:
         subscriptions = self.live_subscriptions.all()
         now = int(time())
         active = []
@@ -1852,15 +1849,14 @@ class HltvPlugin(Star):
                 self.live_subscriptions.remove(item)
             else:
                 active.append(item)
-        grouped: dict[tuple[str, str], list[dict]] = {}
+        matches: dict[str, str] = {}
         for item in active:
             start_unix = int(item.get("start_unix") or 0)
             if item.get("pending_start") and start_unix > now + 10 * 60:
                 continue
-            key = (str(item.get("match_id") or ""), str(item.get("url") or ""))
-            grouped.setdefault(key, []).append(item)
+            matches.setdefault(str(item.get("match_id") or ""), str(item.get("url") or ""))
 
-        for (match_id, url), subscribers in grouped.items():
+        for match_id, url in matches.items():
             try:
                 background_request = getattr(self.client, "background_request", None)
                 if callable(background_request):
@@ -1878,8 +1874,45 @@ class HltvPlugin(Star):
             except HltvError as e:
                 logger.warning(f"[hltv] 直播提醒查询失败({match_id}): {e}")
                 continue
-            for item in subscribers:
-                if not self.live_subscriptions.contains(item):
+            await self._dispatch_live_notices(match_id, snapshot, now)
+            waiting = [
+                int(item.get("last_map_index") or 0)
+                for item in self.live_subscriptions.all()
+                if str(item.get("match_id") or "") == match_id
+                and (item.get("pending_start") or item.get("awaiting_map_start"))
+            ]
+            task = self._opening_tasks.get(match_id)
+            if waiting and snapshot.get("_opening_config") and snapshot.get("status") == "live":
+                if task is None or task.done():
+                    self._opening_tasks[match_id] = asyncio.create_task(
+                        self._watch_map_opening(match_id, snapshot, min(waiting))
+                    )
+            elif task is not None:
+                task.cancel()
+        for match_id, task in list(self._opening_tasks.items()):
+            if match_id not in matches:
+                task.cancel()
+            if task.done():
+                self._opening_tasks.pop(match_id)
+
+    async def _watch_map_opening(self, match_id: str, snapshot: dict, after_map: int):
+        try:
+            opening = await self.client.wait_for_map_opening(snapshot, after_map)
+            if opening:
+                await self._dispatch_live_notices(match_id, opening, int(time()))
+                return
+        except Exception as e:
+            logger.warning(f"[hltv] 开图监听失败({match_id}): {type(e).__name__}")
+        # Fall back to regular polling before attempting another connection.
+        await asyncio.sleep(max(self.live_poll_interval, 90))
+
+    async def _dispatch_live_notices(self, match_id: str, snapshot: dict, now: int):
+        async with self._live_notice_lock:
+            for item in self.live_subscriptions.all():
+                if (
+                    str(item.get("match_id") or "") != match_id
+                    or not self.live_subscriptions.contains(item)
+                ):
                     continue
                 updated, events, finished = advance_subscription(
                     item,
@@ -1948,21 +1981,22 @@ class HltvPlugin(Star):
                         self.live_subscriptions.remove(item)
                     else:
                         self.live_subscriptions.update(updated)
-        return any(
-            item.get("awaiting_map_start") for item in self.live_subscriptions.all()
-        )
 
     # ---------------------------------------------------------------- 生命周期
 
     async def terminate(self):
         """插件卸载/停用时清理。"""
-        tasks = [task for task in (self._push_task, self._live_watch_task) if task]
+        tasks = [
+            task for task in (self._push_task, self._live_watch_task, *self._opening_tasks.values())
+            if task
+        ]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._push_task = None
         self._live_watch_task = None
+        self._opening_tasks.clear()
         await self.client.close()
         self.client.clear_cache()
         logger.info("[hltv] 插件已卸载")

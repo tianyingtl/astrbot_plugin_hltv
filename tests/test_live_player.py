@@ -5,6 +5,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
@@ -1937,6 +1938,76 @@ class ScorebotSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(FakeSession.instance.websocket.closed)
         self.assertTrue(FakeSession.instance.closed)
 
+    async def test_scorebot_rejection_does_not_open_another_connection(self):
+        client = HltvClient(proxy_list=["http://proxy.test:8080"])
+        config = {"list_id": "123"}
+        with patch.object(
+            client, "_fetch_scorebot_sync", side_effect=OSError("WebSocket upgrade: HTTP 429")
+        ) as connect:
+            self.assertIsNone(await client._fetch_scorebot(config))
+            self.assertIsNone(await client.wait_for_map_opening({"_opening_config": config}, 0))
+            self.assertIsNone(await client._fetch_scorebot(config))
+            self.assertEqual(connect.call_count, 1)
+
+    async def test_scheduled_page_prepares_opening_without_requesting_a_score(self):
+        client = HltvClient()
+        client._fetch_raw = AsyncMock(return_value=BeautifulSoup(
+            '<div class="team1-gradient"><a href="/team/10/faze">FaZe</a></div>'
+            '<div class="team2-gradient"><a href="/team/20/navi">NAVI</a></div>',
+            "html.parser",
+        ))
+        client._fetch_scorebot = AsyncMock()
+        snapshot = await client.get_match_snapshot("123", "https://www.hltv.org/matches/123/test", watch=True)
+        self.assertEqual(snapshot["_opening_config"]["team1_id"], "10")
+        self.assertEqual(snapshot["_opening_config"]["team2_id"], "20")
+        client._fetch_scorebot.assert_not_awaited()
+
+    async def test_opening_feed_emits_on_first_running_frame_not_first_point(self):
+        client = HltvClient()
+        config = {
+            "url": "https://scorebot-lb.hltv.org", "list_id": "123",
+            "team1_id": "10", "team2_id": "20",
+        }
+        board = {
+            "mapName": "de_mirage", "ctTeamId": 10, "tTeamId": 20,
+            "ctTeamScore": 0, "tTeamScore": 0, "currentRound": 1,
+            "roundTimeRemainingMS": 111000,
+        }
+        def start_frame(**fields):
+            return "42" + json.dumps(["scoreboard", {**board, **fields}])
+
+        ws = types.SimpleNamespace(
+            recv_str=AsyncMock(side_effect=[
+                '0{"pingInterval":25000,"pingTimeout":60000}', "40",
+                "42" + json.dumps(["log", json.dumps({"log": [{"MatchStarted": {"map": "de_mirage"}}]})]),
+                start_frame(mapName="de_nuke", live=True, currentRoundState="started", frozen=False),
+                start_frame(live=False, currentRoundState="warmup", frozen=False),
+                start_frame(live=True, currentRoundState="freezetime", frozen=True),
+                start_frame(live=True, currentRoundState="started", frozen=True),
+                start_frame(live=True, currentRoundState="started", frozen=False),
+            ]),
+            send_str=AsyncMock(),
+        )
+
+        @asynccontextmanager
+        async def ws_connect(*_args, **_kwargs):
+            yield ws
+
+        @asynccontextmanager
+        async def session(*_args, **_kwargs):
+            yield types.SimpleNamespace(ws_connect=ws_connect)
+
+        with patch("core.client.CurlAsyncSession", session):
+            result = await client.wait_for_map_opening(
+                {"_opening_config": config, "maps": [{"map": "Nuke"}, {"map": "Mirage"}],
+                 "maps_score": "1:0"}, 1
+            )
+
+        self.assertEqual(ws.recv_str.await_count, 8)
+        self.assertEqual(result["current_score"], "0:0")
+        self.assertEqual(result["active_map_index"], 2)
+        self.assertEqual(result["maps_score"], "1:0")
+        self.assertTrue(result["round_live"])
 
 class LiveSubscriptionTests(unittest.TestCase):
     def test_plugin_data_dir_prefers_astrbot_data_path(self):
@@ -2249,6 +2320,25 @@ class LiveSubscriptionTests(unittest.TestCase):
         self.assertEqual([item["kind"] for item in events], ["map_started"])
         _, events, _ = advance_subscription(updated, second_map)
         self.assertEqual(events, [])
+
+    def test_finished_map_with_more_maps_waits_and_stale_frames_do_not_renotify(self):
+        sub = {"last_map_index": 1, "last_map_name": "Nuke"}
+        between = {
+            "status": "live", "best_of": "BO3", "maps_score": "1:0",
+            "active_map_index": 1, "current_map_name": "", "map_total": 3,
+            "maps": [{"map": "Nuke", "finished": True}, {"map": "Mirage"}, {"map": "Cache"}],
+        }
+        sub, notices, _ = advance_subscription(sub, between)
+        self.assertTrue(sub["awaiting_map_start"])
+        self.assertEqual(notices, [])
+        opening = {**between, "active_map_index": 2, "current_map_name": "Mirage",
+                   "current_score": "0:0", "round_live": True}
+        sub, notices, _ = advance_subscription(sub, opening)
+        self.assertEqual([notice["kind"] for notice in notices], ["map_started"])
+        stale = {**between, "current_map_name": "Nuke", "current_score": "13:8"}
+        sub, notices, _ = advance_subscription(sub, stale)
+        self.assertEqual(notices, [])
+        self.assertEqual(sub["last_map_name"], "Mirage")
 
     def test_pending_match_notifies_once_when_first_map_really_starts(self):
         subscription = {

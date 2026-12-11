@@ -19,7 +19,7 @@
   "live_poll_interval": {
     "description": "直播订阅检查间隔（秒）",
     "type": "int",
-    "hint": "通过 /live <序号...> 或 /live <队名> 订阅后检查开图和 Rating。范围 20-300 秒；等开图时加快 scorebot 检查，比赛网页至少缓存 60 秒。被拦截后会自动冷却。",
+    "hint": "通过 /live <序号...> 或 /live <队名> 订阅后检查开图和 Rating。范围 20-300 秒；等开图时共用实时连接，不加快轮询。比赛网页至少缓存 60 秒，被拦截后会自动冷却。",
     "default": 45
   },
   "enable_push": {

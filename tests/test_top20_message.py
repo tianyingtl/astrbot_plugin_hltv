@@ -384,6 +384,60 @@ class HltvKnowledgeToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveCommandTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _watch_plugin(module):
+        plugin = module.HltvPlugin.__new__(module.HltvPlugin)
+        plugin._opening_tasks = {}
+        plugin._live_notice_lock = asyncio.Lock()
+        plugin.live_poll_interval = 45
+        return plugin
+
+    async def test_waiting_subscribers_share_feed_and_get_at_before_next_poll(self):
+        module = _load_main_module()
+        plugin = self._watch_plugin(module)
+        plugin.context = types.SimpleNamespace(send_message=AsyncMock(return_value=True))
+        match = {"id": "123", "url": "https://www.hltv.org/matches/123/test",
+                 "team1": "FaZe", "team2": "NAVI"}
+        waiting = {**match, "status": "live", "current_map_name": "Mirage",
+                   "active_map_index": 1, "current_score": "0:0", "round_live": False,
+                   "best_of": "BO3", "_opening_config": {"list_id": "123"}}
+        opening = {**waiting, "round_live": True}
+        first_point = {**opening, "current_score": "0:1", "round_live": False}
+        release = asyncio.Event()
+
+        async def feed(_snapshot, after_map):
+            self.assertEqual(after_map, 0)
+            await release.wait()
+            return opening
+
+        plugin.client = types.SimpleNamespace(
+            get_match_snapshot=AsyncMock(side_effect=[waiting, waiting, first_point]),
+            wait_for_map_opening=AsyncMock(side_effect=feed),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            plugin.live_subscriptions = module.LiveSubscriptionStore(Path(temp) / "subscriptions.json")
+            for user_id in ("42", "43"):
+                plugin.live_subscriptions.add(
+                    match, None, umo="group:1", user_id=user_id, user_name=user_id,
+                    pending_start=True,
+                )
+            await plugin._poll_live_subscriptions()
+            task = plugin._opening_tasks["123"]
+            await plugin._poll_live_subscriptions()
+            self.assertIs(plugin._opening_tasks["123"], task)
+            plugin.context.send_message.assert_not_awaited()
+
+            release.set()
+            await asyncio.wait_for(task, timeout=1)
+            plugin.client.wait_for_map_opening.assert_awaited_once()
+            sent = [args.args[1].chain for args in plugin.context.send_message.await_args_list]
+            self.assertEqual([chain[0][1][1] for chain in sent], ["42", "43"])
+            self.assertTrue(all("0:0" in chain[1][1] for chain in sent))
+            self.assertEqual(plugin.client.get_match_snapshot.await_count, 2)
+
+            await plugin._poll_live_subscriptions()
+            self.assertEqual(plugin.context.send_message.await_count, 2)
+
     async def test_spoiler_delay_names_dispatch_to_the_same_command(self):
         module = _load_main_module()
         calls = []
@@ -1241,27 +1295,26 @@ class LiveCommandTests(unittest.IsolatedAsyncioTestCase):
             def remove(self, _item):
                 raise AssertionError("future subscription must be kept")
 
-        plugin = module.HltvPlugin.__new__(module.HltvPlugin)
+        plugin = self._watch_plugin(module)
         plugin.live_subscriptions = Store()
         plugin.client = types.SimpleNamespace(get_match_snapshot=AsyncMock())
 
-        waiting = await plugin._poll_live_subscriptions()
+        await plugin._poll_live_subscriptions()
 
-        self.assertFalse(waiting)
+        self.assertEqual(plugin._opening_tasks, {})
         plugin.client.get_match_snapshot.assert_not_awaited()
 
-    async def test_watch_loop_polls_faster_while_waiting_for_map_start(self):
+    async def test_watch_loop_keeps_normal_poll_interval_while_waiting_for_map(self):
         module = _load_main_module()
-        plugin = module.HltvPlugin.__new__(module.HltvPlugin)
-        plugin.live_poll_interval = 45
-        plugin._poll_live_subscriptions = AsyncMock(return_value=True)
+        plugin = self._watch_plugin(module)
+        plugin._poll_live_subscriptions = AsyncMock()
 
         sleep = AsyncMock(side_effect=asyncio.CancelledError)
         with patch.object(module.asyncio, "sleep", sleep):
             with self.assertRaises(asyncio.CancelledError):
                 await plugin._live_watch_loop()
 
-        sleep.assert_awaited_once_with(10)
+        sleep.assert_awaited_once_with(45)
 
     async def test_cooldown_keeps_subscriptions_without_repeated_warnings(self):
         module = _load_main_module()
@@ -1273,15 +1326,16 @@ class LiveCommandTests(unittest.IsolatedAsyncioTestCase):
         store = types.SimpleNamespace(
             all=lambda: [item], remove=AsyncMock(), update=AsyncMock()
         )
-        plugin = module.HltvPlugin.__new__(module.HltvPlugin)
+        plugin = self._watch_plugin(module)
         plugin.live_subscriptions = store
         plugin.client = types.SimpleNamespace(
             get_match_snapshot=AsyncMock(side_effect=module.HltvCooldown(900))
         )
         with patch.object(module.logger, "warning") as warning:
             for _ in range(5):
-                self.assertTrue(await plugin._poll_live_subscriptions())
+                await plugin._poll_live_subscriptions()
         warning.assert_not_called()
+        self.assertEqual(plugin._opening_tasks, {})
         store.remove.assert_not_called()
         store.update.assert_not_called()
 
@@ -1344,7 +1398,7 @@ class LiveCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.sent.append((umo, chain.chain))
                 return True
 
-        plugin = module.HltvPlugin.__new__(module.HltvPlugin)
+        plugin = self._watch_plugin(module)
         plugin.client = Client()
         plugin.context = Context()
         plugin.live_subscriptions = Store()
@@ -1421,7 +1475,7 @@ class LiveCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.sent.append(chain.chain)
                 return True
 
-        plugin = module.HltvPlugin.__new__(module.HltvPlugin)
+        plugin = self._watch_plugin(module)
         plugin.client = Client()
         plugin.context = Context()
         plugin.live_subscriptions = Store()
