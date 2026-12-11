@@ -438,6 +438,53 @@ class LiveCommandTests(unittest.IsolatedAsyncioTestCase):
             await plugin._poll_live_subscriptions()
             self.assertEqual(plugin.context.send_message.await_count, 2)
 
+    async def test_map_opening_feed_is_armed_while_previous_map_is_still_playing(self):
+        module = _load_main_module()
+        plugin = self._watch_plugin(module)
+        plugin.context = types.SimpleNamespace(send_message=AsyncMock(return_value=True))
+        match = {"id": "123", "url": "https://www.hltv.org/matches/123/test",
+                 "team1": "FURIA", "team2": "Spirit", "live": True}
+        second_map = {
+            **match, "status": "live", "best_of": "BO3", "map_total": 3,
+            "active_map_index": 2, "current_map_name": "Dust2", "current_score": "5:3",
+            "round_live": True, "_opening_config": {"list_id": "123"},
+            "maps": [{"map": "Ancient", "finished": True}, {"map": "Dust2"}, {"map": "Mirage"}],
+        }
+        third_map = {**second_map, "active_map_index": 3, "current_map_name": "Mirage"}
+        keep_open = asyncio.Event()
+
+        async def feed(_snapshot, _after_map):
+            await keep_open.wait()
+
+        plugin.client = types.SimpleNamespace(
+            get_match_snapshot=AsyncMock(side_effect=[second_map, second_map, third_map, third_map]),
+            wait_for_map_opening=AsyncMock(side_effect=feed),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            plugin.live_subscriptions = module.LiveSubscriptionStore(Path(temp) / "subscriptions.json")
+            plugin.live_subscriptions.add(
+                match, second_map, umo="group:1", user_id="42", user_name="viewer",
+            )
+            await plugin._poll_live_subscriptions()
+            task = plugin._opening_tasks["123"]
+            try:
+                await asyncio.sleep(0)
+                await plugin._poll_live_subscriptions()
+                self.assertIs(plugin._opening_tasks["123"], task)
+                plugin.client.wait_for_map_opening.assert_awaited_once_with(second_map, 2)
+                plugin.context.send_message.assert_not_awaited()
+
+                await plugin._poll_live_subscriptions()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=1)
+                await plugin._poll_live_subscriptions()
+                self.assertEqual(plugin._opening_tasks, {})
+                plugin.client.wait_for_map_opening.assert_awaited_once()
+                plugin.context.send_message.assert_awaited_once()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_spoiler_delay_names_dispatch_to_the_same_command(self):
         module = _load_main_module()
         calls = []

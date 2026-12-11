@@ -1411,6 +1411,37 @@ class MatchSnapshotTests(unittest.TestCase):
         self.assertEqual(summary["current_score"], "")
         self.assertEqual(summary["active_map_index"], 1)
 
+    def test_stale_completed_map_scoreboard_does_not_mask_map_break(self):
+        config = {"team1_id": "8297", "team2_id": "7020"}
+        summary = HltvClient.summarize_scorebot(
+            {
+                "wins": {"8297": 1, "7020": 1},
+                "mapScores": {
+                    "1": {"mapOrdinal": 1, "map": "de_ancient", "mapOver": True,
+                          "scores": {"8297": 10, "7020": 13}},
+                    "2": {"mapOrdinal": 2, "map": "de_dust2", "mapOver": True,
+                          "scores": {"8297": 13, "7020": 9}},
+                },
+                "_scoreboard": {
+                    "mapName": "de_dust2", "ctTeamId": 8297, "tTeamId": 7020,
+                    "ctTeamScore": 13, "tTeamScore": 9, "live": True,
+                    "currentRoundState": "ended", "roundTimeRemainingMS": 0,
+                },
+            },
+            config,
+            [{"map": name} for name in ("Ancient", "Dust2", "Mirage")],
+        )
+
+        self.assertEqual(summary["maps_score"], "1:1")
+        self.assertEqual(summary["active_map_index"], 2)
+        self.assertEqual(summary["current_map_name"], "")
+        self.assertEqual(summary["current_score"], "")
+        waiting, notices, _ = advance_subscription(
+            {"last_map_index": 2, "last_map_name": "Dust2"}, summary,
+        )
+        self.assertTrue(waiting["awaiting_map_start"])
+        self.assertEqual(notices, [])
+
     def test_map_notice_keeps_small_score_above_series_score(self):
         notice = format_map_started(
             {
@@ -2008,6 +2039,89 @@ class ScorebotSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["active_map_index"], 2)
         self.assertEqual(result["maps_score"], "1:0")
         self.assertTrue(result["round_live"])
+
+    async def test_official_round_start_log_alerts_at_zero_with_stale_live_flag(self):
+        client = HltvClient()
+        config = {
+            "url": "https://scorebot-lb.hltv.org", "list_id": "2400792",
+            "team1_id": "8297", "team2_id": "7020",
+        }
+
+        def event(name, body):
+            return "42" + json.dumps([name, body])
+
+        def log(*entries):
+            return event("log", json.dumps({"log": entries}))
+
+        historical_round = {"RoundStart": {"time": 1797030899000}}
+        history = log(
+            {"MatchStarted": {"map": "de_mirage", "time": 1797031421000}},
+            historical_round,
+            {"MatchStarted": {"map": "de_dust2", "time": 1797030898000}},
+        )
+        legacy = {
+            "listId": 2400792, "wins": {"8297": 1, "7020": 1},
+            "mapScores": {
+                "1": {"mapOrdinal": 1, "map": "de_ancient", "mapOver": True,
+                      "scores": {"8297": 10, "7020": 13}},
+                "2": {"mapOrdinal": 2, "map": "de_dust2", "mapOver": True,
+                      "scores": {"8297": 13, "7020": 9}},
+            },
+        }
+        board = {
+            "mapName": "de_mirage", "ctTeamId": 8297, "tTeamId": 7020,
+            "ctTeamScore": 0, "tTeamScore": 0, "currentRound": 1,
+            "currentRoundState": "started", "live": False, "frozen": False,
+            "roundTimeRemainingMS": 112000,
+        }
+        map_start = {"MatchStarted": {"map": "de_mirage", "time": 1797031647000}}
+        round_start = {"RoundStart": {"time": 1797031667000}}
+        source_frames = [event("score", legacy), event("scoreboard", board)]
+        cases = (
+            ([history, history, *source_frames, log(map_start), log(historical_round)], log(round_start)),
+            ([log(), *source_frames], log(round_start, map_start)),
+        )
+        ws = types.SimpleNamespace(recv_str=AsyncMock(), send_str=AsyncMock())
+
+        @asynccontextmanager
+        async def ws_connect(*_args, **_kwargs):
+            yield ws
+
+        @asynccontextmanager
+        async def session(*_args, **_kwargs):
+            yield types.SimpleNamespace(ws_connect=ws_connect)
+
+        snapshot = {
+            "_opening_config": config, "status": "live", "maps_score": "1:1",
+            "active_map_index": 2,
+            "maps": [{"map": name} for name in ("Ancient", "Dust2", "Mirage")],
+        }
+        for before_pistol, opening in cases:
+            with self.subTest(history=before_pistol[0]):
+                ws.recv_str.reset_mock()
+                ws.recv_str.side_effect = [
+                    '0{"pingInterval":25000,"pingTimeout":60000}', "40",
+                    *before_pistol, opening,
+                    log({"RoundEnd": {"time": 1797031775000,
+                                      "counterTerroristScore": 1, "terroristScore": 0}}),
+                    OSError("connection closed after first point"),
+                ]
+                with (
+                    patch("core.client.CurlAsyncSession", session),
+                    patch("core.client.time.time", return_value=1797031667),
+                ):
+                    result = await client.wait_for_map_opening(snapshot, 2)
+
+                self.assertEqual(ws.recv_str.await_count, len(before_pistol) + 3)
+                self.assertEqual(result["active_map_index"], 3)
+                self.assertEqual(result["current_map_name"], "Mirage")
+                self.assertEqual(result["current_score"], "0:0")
+                self.assertEqual(result["maps_score"], "1:1")
+                _, notices, _ = advance_subscription(
+                    {"last_map_index": 2, "last_map_name": "Dust2"}, result,
+                )
+                self.assertEqual([notice["kind"] for notice in notices], ["map_started"])
+
 
 class LiveSubscriptionTests(unittest.TestCase):
     def test_plugin_data_dir_prefers_astrbot_data_path(self):

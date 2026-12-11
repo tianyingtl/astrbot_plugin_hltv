@@ -1073,12 +1073,14 @@ class HltvClient:
         timings = json.loads(greeting[1:])
         ping_interval = max(1, timings.get("pingInterval", 25000) / 1000)
         ping_timeout = timings.get("pingTimeout", 60000) / 1000
-        deadline = time.monotonic() + 600
         ping_at = time.monotonic() + ping_interval
         waiting_pong = False
         legacy = scoreboard = None
+        log_time, log_map, pistol = 0, "", False
+        saw_log = False
         await ws.send_str("40")
-        while (now := time.monotonic()) < deadline:
+        while True:
+            now = time.monotonic()
             # Engine.IO 3 expects the client to initiate heartbeats.
             if now >= ping_at:
                 if waiting_pong:
@@ -1086,7 +1088,7 @@ class HltvClient:
                 await ws.send_str("2")
                 waiting_pong, ping_at = True, now + ping_timeout
             try:
-                incoming = await ws.recv_str(timeout=min(deadline, ping_at) - now)
+                incoming = await ws.recv_str(timeout=ping_at - now)
             except WebSocketTimeout:
                 continue
             if incoming == "40":
@@ -1098,6 +1100,28 @@ class HltvClient:
                 await ws.send_str("3")
             elif incoming.startswith("42"):
                 event, body, *_ = json.loads(incoming[2:])
+                if event == "log":
+                    # The first batch is history. Later packets can repeat the same entries.
+                    markers = self._opening_log_markers(body)
+                    from_history, saw_log = not saw_log, True
+                    opening = ""
+                    for stamp, kind, detail in markers:
+                        if stamp <= log_time:
+                            continue
+                        if kind == "MatchStarted":
+                            log_map, pistol, opening = detail.get("map") or "", True, ""
+                        elif kind == "RoundStart" and pistol:
+                            opening = log_map
+                            pistol = False
+                        elif kind in {"RoundEnd", "Restart"}:
+                            pistol, opening = False, ""
+                    if markers:
+                        log_time = max(log_time, markers[-1][0])
+                    if opening and not from_history:
+                        notice = self._opening_from_log(snapshot, config, legacy, opening, after_map)
+                        if notice:
+                            return notice
+                    continue
                 if not isinstance(body, dict):
                     continue
                 if event == "score" and str(body.get("listId")) == list_id:
@@ -1121,7 +1145,57 @@ class HltvClient:
                         **snapshot, **summary, "map_ratings": [], "ratings": [],
                         "maps_score": summary["maps_score"] or snapshot.get("maps_score", ""),
                     }
-        return None
+
+    @staticmethod
+    def _opening_log_markers(payload: Any) -> list[tuple[int, str, dict]]:
+        log = json.loads(payload) if isinstance(payload, str) else payload
+        if not isinstance(log, dict):
+            return []
+        markers = [
+            (detail["time"], kind, detail)
+            for entry in (log.get("log") or []) if isinstance(entry, dict)
+            for kind, detail in entry.items()
+            if kind in {"MatchStarted", "RoundStart", "RoundEnd", "Restart"}
+            and isinstance(detail, dict) and isinstance(detail.get("time"), int)
+        ]
+        return sorted(markers, key=lambda item: item[0])
+
+    @classmethod
+    def _opening_from_log(
+        cls, snapshot: dict, config: dict, legacy: dict | None, raw_map: str, after_map: int
+    ) -> dict | None:
+        name = cls._scorebot_map_name(raw_map)
+        if name == "?":
+            return None
+        series = cls.summarize_scorebot(
+            legacy or {"_legacy_score_available": False}, config, snapshot.get("maps") or []
+        )
+        maps = series["maps"]
+        index = next(
+            (i for i, item in enumerate(maps, 1) if item["map"].casefold() == name.casefold()),
+            0,
+        )
+        if not index:
+            if after_map and (
+                len(maps) < after_map or not all(m.get("finished") for m in maps[:after_map])
+            ):
+                return None
+            index = after_map + 1
+        if index <= after_map:
+            return None
+        if index <= len(maps):
+            item = maps[index - 1]
+            if item.get("finished") or any(
+                str(item.get(side) or "").isdigit() and int(item[side]) > 0 for side in ("s1", "s2")
+            ):
+                return None
+        return {
+            **snapshot, **series, "map_ratings": [], "ratings": [],
+            "current_map_name": name, "current_score": "0:0", "current_map": f"{name} 0:0",
+            "active_map_index": index, "map_total": max(series["map_total"], index),
+            "maps_score": series["maps_score"] or snapshot.get("maps_score", ""),
+            "round_live": True, "score_source": "round_log",
+        }
 
     @staticmethod
     def _scorebot_value(values: Any, team_id: str) -> Any:
@@ -1357,6 +1431,8 @@ class HltvClient:
         current_item = next(
             (item for item in maps if map_key(item.get("map")) == live_key), None
         )
+        if current_item is not None and current_item.get("finished"):
+            return summary
         if current_item is not None:
             live_index = int(current_item.get("ordinal") or live_index or 1)
             current_item["played"] = True

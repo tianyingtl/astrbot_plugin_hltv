@@ -1875,11 +1875,15 @@ class HltvPlugin(Star):
                 logger.warning(f"[hltv] 直播提醒查询失败({match_id}): {e}")
                 continue
             await self._dispatch_live_notices(match_id, snapshot, now)
+            map_total = int(snapshot.get("map_total") or len(snapshot.get("maps") or []))
             waiting = [
                 int(item.get("last_map_index") or 0)
                 for item in self.live_subscriptions.all()
                 if str(item.get("match_id") or "") == match_id
-                and (item.get("pending_start") or item.get("awaiting_map_start"))
+                and (
+                    item.get("pending_start") or item.get("awaiting_map_start")
+                    or 0 < int(item.get("last_map_index") or 0) < map_total
+                )
             ]
             task = self._opening_tasks.get(match_id)
             if waiting and snapshot.get("_opening_config") and snapshot.get("status") == "live":
@@ -1899,6 +1903,11 @@ class HltvPlugin(Star):
         try:
             opening = await self.client.wait_for_map_opening(snapshot, after_map)
             if opening:
+                logger.info(
+                    f"[hltv] 开图信号({match_id}) MAP {opening['active_map_index']} "
+                    f"{opening['current_map_name']} {opening['current_score']} "
+                    f"source={opening.get('score_source', '')}"
+                )
                 await self._dispatch_live_notices(match_id, opening, int(time()))
                 return
         except Exception as e:
